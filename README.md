@@ -24,6 +24,7 @@ Works with the **free version** of DaVinci Resolve. No extra libraries to instal
 - **Choose which tracks to load** when you start, and reselect any time.
 - **Keyboard navigation** — Up/Down (and Tab) jump to the next/previous title.
 - **Play/Pause from the tool** — press `F5` to toggle Resolve playback (Windows only).
+- **Delete unwanted titles** — each row has a **✕ Delete** button that removes that Text+ clip from the timeline, and **Delete empty Text+** sweeps away every clip whose text is blank (handy after deleting lines with Find & Replace). Other clips are never moved — a gap is simply left behind.
 - **Non-destructive** — colors, fonts, position and size are never touched. Only the text changes, and nothing is written back until you click **Save All**.
 
 ## Requirements
@@ -68,6 +69,7 @@ Works with the **free version** of DaVinci Resolve. No extra libraries to instal
 
 - The `F5` play/pause feature is currently **Windows only** (macOS support is planned for a future update). All editing features work on every platform.
 - Always keep a backup / use Resolve's undo (`Ctrl/Cmd+Z`) — this tool changes title text in your project.
+- The **✕ Delete** and **Delete empty Text+** buttons remove clips from the timeline. A confirmation dialog is shown first, but the tool itself cannot undo a deletion — keep a backup of your project.
 
 ## 日本語版について / Japanese version
 

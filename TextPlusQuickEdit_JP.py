@@ -11,17 +11,24 @@
 # 複数の映像トラック（V1〜V4 など）の Text+ を1本の時系列にまとめて表示。
 # 起動時にどのトラックを読み込むかを選択でき、上下矢印キーで次／前の Text+ へ移動。
 # 文字入力に使わない F5 キーで Resolve の再生/停止を切り替え可能。
+# 各行の ✕ ボタンでその Text+ クリップをタイムラインから削除でき、
+# 「空のText+を削除」ボタンで文字が空のクリップをまとめて掃除できる。
 #
 # 無料版の DaVinci Resolve で動作（Resolve の Scripts メニューから実行する前提）。
 # 追加の Python ライブラリは不要（標準の tkinter のみ）。
 
+import time
 import tkinter as tk
 from tkinter import ttk, messagebox
 
-version = "1.4.0"
+version = "1.5.0"
 
 # 再生/停止に使うキー（文字入力に使わないキーを指定）。変更可。
 PLAYBACK_KEY = "<F5>"
+
+# 1ページに表示する行数。tkinter は縦に並べられる高さに上限（約32,000ピクセル）
+# があり、一度に約460行を超えると途中から表示されなくなるため、ページを分ける。
+PAGE_SIZE = 200
 
 # ------------------------- Resolve API 接続 -------------------------
 # Resolve の中から実行されると resolve オブジェクトが最初から渡される。
@@ -101,7 +108,12 @@ def _force_foreground(hwnd):
 
 
 def send_play_pause():
-    """Resolve に再生/停止（スペース）を送る。成功で True。"""
+    """Resolve に再生/停止（スペース）を送る。成功で True。
+
+    再生中は Resolve の反応が遅れることがあり、前面化した直後にスペースを
+    送って即座に画面を取り戻すと、キーが Resolve に届かず停止できない。
+    そのため前面化後とキー送信後に少し待ちを入れる。
+    """
     if not _PLAYBACK_AVAILABLE:
         return False
     hwnd = _find_resolve_hwnd()
@@ -109,10 +121,18 @@ def send_play_pause():
         return False
     our = _u.GetForegroundWindow()
     _force_foreground(hwnd)
+    # 前面化が効くまで少し待つ(最大約0.3秒)。確認できなくてもキーは送る:
+    # Resolveは複数のウィンドウを持つことがあり、確認が取れない=失敗とは
+    # 限らないため、ここで送信をやめるとF5が全く効かなくなることがある。
+    for _ in range(15):
+        if _u.GetForegroundWindow() == hwnd:
+            break
+        time.sleep(0.02)
     VK_SPACE = 0x20
     KEYEVENTF_KEYUP = 0x0002
     _u.keybd_event(VK_SPACE, 0, 0, 0)
     _u.keybd_event(VK_SPACE, 0, KEYEVENTF_KEYUP, 0)
+    time.sleep(0.12)  # Resolve がキーを受け取るまで待ってから画面を戻す
     if our:
         _force_foreground(our)
     return True
@@ -158,8 +178,8 @@ def frame_to_tc(frame, fps):
 
 def collect_textplus(timeline, fps):
     """タイムライン上の全映像トラックから Text+ ツールを集める。
-    戻り値: [{'track','trackname','start','start_tc','clip','suffix','tool','text'}] のリスト
-    （トラック順 → 時間順に並べ替え済み）"""
+    戻り値: [{'track','trackname','start','start_tc','clip','suffix','tool','text','clipobj'}] のリスト
+    （トラック順 → 時間順に並べ替え済み）。clipobj は削除に使うタイムラインクリップ本体。"""
     items = []
     if not timeline:
         return items
@@ -207,11 +227,33 @@ def collect_textplus(timeline, fps):
                     "track": ti, "trackname": track_name,
                     "start": start_frame, "start_tc": start_tc,
                     "clip": clip_name, "suffix": suffix,
-                    "tool": tool, "text": raw,
+                    "tool": tool, "text": raw, "clipobj": clip,
                 })
     # 時間順（同時刻はトラック順）。複数トラックを1本の時系列に統合して並べる。
     items.sort(key=lambda d: (d["start"], d["track"]))
     return items
+
+
+def is_blank(text):
+    """スペース・改行・全角スペースだけの文字は「空」とみなす。"""
+    return not (text or "").strip()
+
+
+def delete_clips_from_timeline(clips):
+    """タイムラインからクリップを削除する。戻り値: (成功したか, エラー文)。
+    リップル削除はしない（他のクリップの位置は動かさず、跡は空きになる）。"""
+    _, timeline = get_context()
+    if not timeline:
+        return False, "タイムラインが見つかりません"
+    try:
+        ok = timeline.DeleteClips(clips, False)
+    except Exception:
+        # 古い Resolve では第2引数（リップルの有無）が無い場合がある
+        try:
+            ok = timeline.DeleteClips(clips)
+        except Exception as err:
+            return False, str(err)
+    return bool(ok), ""
 
 
 # ------------------------- GUI -------------------------
@@ -223,7 +265,9 @@ def main():
     root.minsize(560, 400)
 
     state = {
-        "entries": [],          # [{'tool':..., 'widget':..., 'original':...}]
+        "entries": [],          # 表示中ページの [{'item':..., 'widget':...}]
+        "items": [],            # 全 Text+（ページをまたいで保持。'current'=編集中の文字）
+        "page": 0,              # 表示中のページ番号（0はじまり）
         "selected_tracks": None,  # 表示するトラック番号の集合（None=未設定）
     }
 
@@ -255,6 +299,17 @@ def main():
     repl.columnconfigure(1, weight=1)
     repl.columnconfigure(3, weight=1)
 
+    # --- ページ切り替えバー ---
+    # 「検索と置換」「句読点削除」「すべて保存」はページに関係なく全行が対象。
+    nav = ttk.Frame(root, padding=(10, 4))
+    nav.pack(side="top", fill="x")
+    page_var = tk.StringVar(value="")
+    prev_btn = ttk.Button(nav, text=f"← 前の{PAGE_SIZE}件", command=lambda: goto_page(-1))
+    prev_btn.pack(side="left")
+    next_btn = ttk.Button(nav, text=f"次の{PAGE_SIZE}件 →", command=lambda: goto_page(1))
+    next_btn.pack(side="left", padx=(6, 0))
+    ttk.Label(nav, textvariable=page_var).pack(side="left", padx=(10, 0))
+
     # --- スクロール可能なリスト領域 ---
     mid = ttk.Frame(root)
     mid.pack(side="top", fill="both", expand=True, padx=10)
@@ -284,8 +339,14 @@ def main():
         except Exception:
             pass
 
+    def focus_widget(w):
+        w.focus_set()
+        w.mark_set("insert", "1.0")  # カーソルを文字の先頭に
+        ensure_visible(w)
+
     def focus_entry(offset, from_widget):
-        # from_widget から offset（+1=次, -1=前）の入力欄へ移動。カーソルは文字の先頭。
+        # from_widget から offset（+1=次, -1=前）の入力欄へ移動。
+        # ページの端まで来たら自動的に前後のページへ切り替わる。
         widgets = [e["widget"] for e in state["entries"]]
         if not widgets:
             return "break"
@@ -293,11 +354,18 @@ def main():
             i = widgets.index(from_widget)
         except ValueError:
             return "break"
-        j = (i + offset) % len(widgets)
-        nxt = widgets[j]
-        nxt.focus_set()
-        nxt.mark_set("insert", "1.0")  # カーソルを文字の先頭に
-        ensure_visible(nxt)
+        j = i + offset
+        if j >= len(widgets):
+            if state["page"] < total_pages() - 1:
+                goto_page(1, focus="first")
+                return "break"
+            j = 0  # 最終ページでは先頭の行に戻る
+        elif j < 0:
+            if state["page"] > 0:
+                goto_page(-1, focus="last")
+                return "break"
+            j = len(widgets) - 1  # 先頭ページでは末尾の行に回る
+        focus_widget(widgets[j])
         return "break"
 
     def on_tab(event, forward=True):
@@ -318,23 +386,44 @@ def main():
                 return  # 欄の中で1行上へ（既定動作にまかせる）
         return focus_entry(1 if down else -1, w)
 
-    def build_rows(items):
+    def sync_page():
+        # 表示中ページの入力欄の文字を items 側に控える。
+        # ページ切り替え・置換・保存の前に必ず呼ぶ（編集内容を失わないため）。
+        for e in state["entries"]:
+            e["item"]["current"] = e["widget"].get("1.0", "end-1c")
+
+    def total_pages():
+        return max(1, (len(state["items"]) + PAGE_SIZE - 1) // PAGE_SIZE)
+
+    def build_page(focus=None, scroll=0.0):
         for child in inner.winfo_children():
             child.destroy()
         state["entries"] = []
-        if not items:
+        items = state["items"]
+        pages = total_pages()
+        state["page"] = min(max(0, state["page"]), pages - 1)
+        start = state["page"] * PAGE_SIZE
+        shown = items[start:start + PAGE_SIZE]
+        page_var.set(f"{start + 1}〜{start + len(shown)}行目 / 全{len(items)}件" if items else "")
+        prev_btn.state(["disabled"] if state["page"] <= 0 else ["!disabled"])
+        next_btn.state(["disabled"] if state["page"] >= pages - 1 else ["!disabled"])
+        if not shown:
             ttk.Label(inner, text="表示する Text+ がありません（トラックの選択や「再読み込み」をお試しください）。",
                       foreground="#a00").pack(anchor="w", pady=20)
             return
-        # 複数トラックを1本の時系列にまとめて、上から時間順に並べる。
-        for n, it in enumerate(items, start=1):
+        # 複数トラックを1本の時系列にまとめて、上から時間順に並べる（番号は全体通し）。
+        for n, it in enumerate(shown, start=start + 1):
             title = f"{n}.  {it['start_tc']}  [V{it['track']}]  | {it['clip']}{it['suffix']}"
             box = ttk.LabelFrame(inner, text=title, padding=(8, 4))
             box.pack(fill="x", expand=True, pady=4, padx=2)
-            lines = max(1, min(6, it["text"].count("\n") + 1))
+            lines = max(1, min(6, it["current"].count("\n") + 1))
             txt = tk.Text(box, height=lines, wrap="word", font=("Meiryo", 11))
-            txt.insert("1.0", it["text"])
-            txt.pack(fill="x", expand=True)
+            txt.insert("1.0", it["current"])
+            txt.grid(row=0, column=0, sticky="we")
+            # この行（クリップ）をタイムラインから削除するボタン
+            ttk.Button(box, text="✕ 削除", width=7,
+                       command=lambda i=it: delete_row(i)).grid(row=0, column=1, sticky="n", padx=(6, 0))
+            box.columnconfigure(0, weight=1)
             # 上下矢印で欄を移動（複数行は端の行でだけ隣の欄へ）。
             txt.bind("<Down>", lambda e: on_arrow(e, True))
             txt.bind("<Up>", lambda e: on_arrow(e, False))
@@ -342,7 +431,20 @@ def main():
             txt.bind("<Tab>", lambda e: on_tab(e, True))
             txt.bind("<Shift-Tab>", lambda e: on_tab(e, False))
             txt.bind("<Shift-ISO_Left_Tab>", lambda e: on_tab(e, False))
-            state["entries"].append({"tool": it["tool"], "widget": txt, "original": it["text"]})
+            state["entries"].append({"item": it, "widget": txt})
+        inner.update_idletasks()
+        canvas.configure(scrollregion=canvas.bbox("all"))
+        canvas.yview_moveto(scroll)
+        if focus and state["entries"]:
+            focus_widget(state["entries"][0 if focus == "first" else -1]["widget"])
+
+    def goto_page(delta, focus=None):
+        sync_page()
+        new_page = min(max(0, state["page"] + delta), total_pages() - 1)
+        if new_page == state["page"]:
+            return
+        state["page"] = new_page
+        build_page(focus=focus)
 
     def show_track_dialog(available):
         # available: [(track, trackname, count)] を昇順で。戻り値: 選択されたtrackの集合 or None（キャンセル）。
@@ -388,12 +490,14 @@ def main():
             status_var.set("")
             messagebox.showwarning("TextPlusQuickEdit",
                                    "開いているタイムラインが見つかりません。\nResolve でタイムラインを開いてから「再読み込み」を押してください。")
-            build_rows([])
+            state["items"] = []
+            build_page()
             return
         fps = get_fps(project, timeline)
         all_items = collect_textplus(timeline, fps)
         if not all_items:
-            build_rows([])
+            state["items"] = []
+            build_page()
             status_var.set("このタイムラインには Text+ が見つかりませんでした")
             return
         # Text+ を含むトラック（番号・名前・個数）を導出
@@ -417,7 +521,11 @@ def main():
 
         sel = state["selected_tracks"]
         items = [it for it in all_items if it["track"] in sel]
-        build_rows(items)
+        for it in items:
+            it["current"] = it["text"]
+        state["items"] = items
+        state["page"] = 0
+        build_page()
         if sel:
             tracks_label = "、".join(f"V{tr}" for tr in sorted(sel))
             status_var.set(f"{len(items)} 個の Text+ を表示（{tracks_label}）")
@@ -431,66 +539,65 @@ def main():
         load_items(ask=True)
 
     def do_replace(search, replace):
-        # 一覧（画面）の文字に対して一括置換する。実際の Text+ には
+        # 全ページの文字に対して一括置換する。実際の Text+ には
         # 「すべて保存」を押すまで反映されない（確認のための一段階）。
         if not search:
             status_var.set("検索する文字を入力してください")
             return
-        entries = state["entries"]
-        if not entries:
+        sync_page()
+        items = state["items"]
+        if not items:
             status_var.set("置換する Text+ がありません")
             return
         total = 0
-        for e in entries:
-            w = e["widget"]
-            cur = w.get("1.0", "end-1c")
-            n = cur.count(search)
+        for it in items:
+            n = it["current"].count(search)
             if n:
-                w.delete("1.0", "end")
-                w.insert("1.0", cur.replace(search, replace))
+                it["current"] = it["current"].replace(search, replace)
                 total += n
         if total:
-            status_var.set(f"{total} 箇所を置換しました（反映するには「すべて保存」）")
+            build_page(scroll=canvas.yview()[0])
+            status_var.set(f"{total} 箇所を置換しました（全ページ対象・反映するには「すべて保存」）")
         else:
             status_var.set("該当する文字は見つかりませんでした")
 
     def do_remove_punct():
-        entries = state["entries"]
-        if not entries:
+        sync_page()
+        items = state["items"]
+        if not items:
             status_var.set("対象の Text+ がありません")
             return
         marks = ["、", "。", "，", "．"]
         total = 0
-        for e in entries:
-            w = e["widget"]
-            cur = w.get("1.0", "end-1c")
-            new = cur
+        for it in items:
+            new = it["current"]
             cnt = 0
             for m in marks:
                 cnt += new.count(m)
                 new = new.replace(m, "")
             if cnt:
-                w.delete("1.0", "end")
-                w.insert("1.0", new)
+                it["current"] = new
                 total += cnt
         if total:
-            status_var.set(f"句読点を {total} 個削除しました（反映するには「すべて保存」）")
+            build_page(scroll=canvas.yview()[0])
+            status_var.set(f"句読点を {total} 個削除しました（全ページ対象・反映するには「すべて保存」）")
         else:
             status_var.set("句読点は見つかりませんでした")
 
     def save_all():
-        entries = state["entries"]
-        if not entries:
+        sync_page()
+        items = state["items"]
+        if not items:
             status_var.set("保存する Text+ がありません")
             return
         changed, failed = 0, 0
-        for e in entries:
-            new_text = e["widget"].get("1.0", "end-1c")
-            if new_text == e["original"]:
+        for it in items:
+            new_text = it["current"]
+            if new_text == it["text"]:
                 continue
             try:
-                e["tool"].SetInput("StyledText", new_text)
-                e["original"] = new_text
+                it["tool"].SetInput("StyledText", new_text)
+                it["text"] = new_text
                 changed += 1
             except Exception as err:
                 failed += 1
@@ -503,6 +610,70 @@ def main():
         else:
             status_var.set("変更はありませんでした")
 
+    def remove_deleted_from_list(clips):
+        # 削除済みクリップの行を一覧から取り除き、表示を作り直す。
+        dead = {id(c) for c in clips}
+        state["items"] = [x for x in state["items"] if id(x["clipobj"]) not in dead]
+        build_page(scroll=canvas.yview()[0])
+
+    def delete_row(it):
+        # 行の ✕ ボタン：その Text+ クリップをタイムラインから削除する。
+        sync_page()  # 他の行の編集中の文字を失わないため
+        clip = it["clipobj"]
+        siblings = [x for x in state["items"] if x["clipobj"] is clip]
+        preview = (it["current"].splitlines() or [""])[0]
+        if len(preview) > 20:
+            preview = preview[:20] + "…"
+        if is_blank(it["current"]):
+            preview = "（空）"
+        msg = (f"このText+をタイムラインから削除しますか？\n\n"
+               f"{it['start_tc']}  [V{it['track']}]  {it['clip']}\n「{preview}」")
+        if len(siblings) > 1:
+            msg += f"\n\n※このクリップには Text+ が {len(siblings)} 個入っており、クリップごとまとめて削除されます。"
+        msg += "\n\n※削除はこのツールでは元に戻せません。"
+        if not messagebox.askyesno("削除の確認", msg):
+            return
+        ok, err = delete_clips_from_timeline([clip])
+        if not ok:
+            messagebox.showerror("TextPlusQuickEdit",
+                                 "削除できませんでした。「再読み込み」を押してから、もう一度お試しください。"
+                                 + (f"\n\n詳細: {err}" if err else ""))
+            return
+        remove_deleted_from_list([clip])
+        status_var.set("1 個のクリップをタイムラインから削除しました")
+
+    def delete_blanks():
+        # 文字が空になっている Text+ クリップをまとめて削除する。
+        # 画面上で空にしただけ（未保存）の行も対象になる。
+        sync_page()
+        items = state["items"]
+        if not items:
+            status_var.set("対象の Text+ がありません")
+            return
+        # クリップ単位でまとめ、中の Text+ が全部空のクリップだけを対象にする
+        by_clip = {}
+        for it in items:
+            by_clip.setdefault(id(it["clipobj"]), []).append(it)
+        targets = [g[0]["clipobj"] for g in by_clip.values()
+                   if all(is_blank(x["current"]) for x in g)]
+        if not targets:
+            status_var.set("文字が空の Text+ は見つかりませんでした")
+            return
+        if not messagebox.askyesno("削除の確認",
+                                   f"文字が空の Text+ クリップが {len(targets)} 個見つかりました。\n"
+                                   f"タイムラインから削除しますか？\n\n"
+                                   f"※映像や音声のクリップには触りません。\n"
+                                   f"※削除はこのツールでは元に戻せません。"):
+            return
+        ok, err = delete_clips_from_timeline(targets)
+        if not ok:
+            messagebox.showerror("TextPlusQuickEdit",
+                                 "削除できませんでした。「再読み込み」を押してから、もう一度お試しください。"
+                                 + (f"\n\n詳細: {err}" if err else ""))
+            return
+        remove_deleted_from_list(targets)
+        status_var.set(f"空の Text+ {len(targets)} 個をタイムラインから削除しました")
+
     def toggle_playback(event=None):
         # 文字入力中でも F5 で Resolve の再生/停止を切り替える。
         if not _PLAYBACK_AVAILABLE:
@@ -511,7 +682,7 @@ def main():
         if send_play_pause():
             status_var.set("▶/⏸ 再生・停止を切り替えました（F5）")
         else:
-            status_var.set("DaVinci Resolve のウィンドウが見つかりません")
+            status_var.set("Resolve に再生キーを送れませんでした（もう一度 F5 を押してください）")
         return "break"
 
     # --- 下部バー ---
@@ -522,6 +693,7 @@ def main():
     ttk.Button(bottom, text="▶/⏸ 再生・停止 (F5)", command=toggle_playback).pack(side="left", padx=(8, 0))
     save_btn = ttk.Button(bottom, text="すべて保存", command=save_all)
     save_btn.pack(side="right")
+    ttk.Button(bottom, text="空のText+を削除", command=delete_blanks).pack(side="right", padx=(0, 10))
 
     # F5（文字入力に使わないキー）で再生/停止。入力欄にフォーカスがあっても効くよう bind_all。
     root.bind_all(PLAYBACK_KEY, toggle_playback)

@@ -12,17 +12,24 @@
 # single chronological list. On launch you can choose which tracks to load,
 # and the Up/Down arrow keys move to the next/previous Text+.
 # Press F5 to toggle Resolve's play/pause (Windows only).
+# Each row has a ✕ button that deletes that Text+ clip from the timeline,
+# and "Delete empty Text+" removes every clip whose text is blank.
 #
 # Works with the free version of DaVinci Resolve (run it from Resolve's
 # Scripts menu). No extra Python libraries required (standard tkinter only).
 
+import time
 import tkinter as tk
 from tkinter import ttk, messagebox
 
-version = "1.4.0"
+version = "1.5.0"
 
 # Key used to toggle play/pause (pick a key you don't type with). Editable.
 PLAYBACK_KEY = "<F5>"
+
+# Rows shown per page. tkinter cannot draw widgets stacked taller than about
+# 32,000 pixels (roughly 460 rows), so long lists are split into pages.
+PAGE_SIZE = 200
 
 # ------------------------- Resolve API connection -------------------------
 # When run from inside Resolve, the `resolve` object is provided automatically.
@@ -103,7 +110,13 @@ def _force_foreground(hwnd):
 
 
 def send_play_pause():
-    """Send play/pause (Space) to Resolve. Returns True on success."""
+    """Send play/pause (Space) to Resolve. Returns True on success.
+
+    While Resolve is playing it can be slow to respond. If we send Space
+    right after the window switch and take focus back immediately, the key
+    may never reach Resolve and playback cannot be stopped. So we add short
+    waits after switching and after sending.
+    """
     if not _PLAYBACK_AVAILABLE:
         return False
     hwnd = _find_resolve_hwnd()
@@ -111,10 +124,19 @@ def send_play_pause():
         return False
     our = _u.GetForegroundWindow()
     _force_foreground(hwnd)
+    # Wait up to ~0.3s for the switch to take effect. Send the key even if
+    # we can't confirm it: Resolve may own several top-level windows, so an
+    # unconfirmed switch is not necessarily a failed one - refusing to send
+    # here can make the key stop working entirely.
+    for _ in range(15):
+        if _u.GetForegroundWindow() == hwnd:
+            break
+        time.sleep(0.02)
     VK_SPACE = 0x20
     KEYEVENTF_KEYUP = 0x0002
     _u.keybd_event(VK_SPACE, 0, 0, 0)
     _u.keybd_event(VK_SPACE, 0, KEYEVENTF_KEYUP, 0)
+    time.sleep(0.12)  # give Resolve time to receive the key before switching back
     if our:
         _force_foreground(our)
     return True
@@ -161,8 +183,9 @@ def frame_to_tc(frame, fps):
 def collect_textplus(timeline, fps):
     """Collect every Text+ tool from all video tracks in the timeline.
     Returns: a list of
-    {'track','trackname','start','start_tc','clip','suffix','tool','text'}
-    (sorted by track, then by time)."""
+    {'track','trackname','start','start_tc','clip','suffix','tool','text','clipobj'}
+    (sorted by track, then by time). 'clipobj' is the timeline item itself,
+    used for deleting the clip."""
     items = []
     if not timeline:
         return items
@@ -210,12 +233,34 @@ def collect_textplus(timeline, fps):
                     "track": ti, "trackname": track_name,
                     "start": start_frame, "start_tc": start_tc,
                     "clip": clip_name, "suffix": suffix,
-                    "tool": tool, "text": raw,
+                    "tool": tool, "text": raw, "clipobj": clip,
                 })
     # Sort by time (ties broken by track). Multiple tracks are merged into
     # one chronological list.
     items.sort(key=lambda d: (d["start"], d["track"]))
     return items
+
+
+def is_blank(text):
+    """Text made only of spaces/newlines (incl. full-width spaces) counts as empty."""
+    return not (text or "").strip()
+
+
+def delete_clips_from_timeline(clips):
+    """Delete clips from the timeline. Returns (success, error message).
+    No ripple delete: other clips stay in place and a gap is left behind."""
+    _, timeline = get_context()
+    if not timeline:
+        return False, "No timeline found"
+    try:
+        ok = timeline.DeleteClips(clips, False)
+    except Exception:
+        # Older Resolve versions may not take the second (ripple) argument.
+        try:
+            ok = timeline.DeleteClips(clips)
+        except Exception as err:
+            return False, str(err)
+    return bool(ok), ""
 
 
 # ------------------------- GUI -------------------------
@@ -227,7 +272,9 @@ def main():
     root.minsize(560, 400)
 
     state = {
-        "entries": [],          # [{'tool':..., 'widget':..., 'original':...}]
+        "entries": [],          # current page: [{'item':..., 'widget':...}]
+        "items": [],            # all Text+ (kept across pages; 'current' = edited text)
+        "page": 0,              # current page number (0-based)
         "selected_tracks": None,  # set of track numbers to show (None = unset)
     }
 
@@ -256,6 +303,17 @@ def main():
               foreground="#777").grid(row=1, column=0, columnspan=5, sticky="w", pady=(2, 0))
     repl.columnconfigure(1, weight=1)
     repl.columnconfigure(3, weight=1)
+
+    # --- Pagination bar ---
+    # "Find & Replace" and "Save All" always cover every row on every page.
+    nav = ttk.Frame(root, padding=(10, 4))
+    nav.pack(side="top", fill="x")
+    page_var = tk.StringVar(value="")
+    prev_btn = ttk.Button(nav, text=f"← Previous {PAGE_SIZE}", command=lambda: goto_page(-1))
+    prev_btn.pack(side="left")
+    next_btn = ttk.Button(nav, text=f"Next {PAGE_SIZE} →", command=lambda: goto_page(1))
+    next_btn.pack(side="left", padx=(6, 0))
+    ttk.Label(nav, textvariable=page_var).pack(side="left", padx=(10, 0))
 
     # --- Scrollable list area ---
     mid = ttk.Frame(root)
@@ -286,9 +344,14 @@ def main():
         except Exception:
             pass
 
+    def focus_widget(w):
+        w.focus_set()
+        w.mark_set("insert", "1.0")  # cursor to the start of the text
+        ensure_visible(w)
+
     def focus_entry(offset, from_widget):
         # Move from from_widget by offset (+1 = next, -1 = previous).
-        # Cursor goes to the start of the text.
+        # At the edge of a page this switches to the previous/next page.
         widgets = [e["widget"] for e in state["entries"]]
         if not widgets:
             return "break"
@@ -296,11 +359,18 @@ def main():
             i = widgets.index(from_widget)
         except ValueError:
             return "break"
-        j = (i + offset) % len(widgets)
-        nxt = widgets[j]
-        nxt.focus_set()
-        nxt.mark_set("insert", "1.0")  # cursor to the start of the text
-        ensure_visible(nxt)
+        j = i + offset
+        if j >= len(widgets):
+            if state["page"] < total_pages() - 1:
+                goto_page(1, focus="first")
+                return "break"
+            j = 0  # wrap to the top on the last page
+        elif j < 0:
+            if state["page"] > 0:
+                goto_page(-1, focus="last")
+                return "break"
+            j = len(widgets) - 1  # wrap to the bottom on the first page
+        focus_widget(widgets[j])
         return "break"
 
     def on_tab(event, forward=True):
@@ -322,23 +392,45 @@ def main():
                 return  # move up one line within the entry (default behavior)
         return focus_entry(1 if down else -1, w)
 
-    def build_rows(items):
+    def sync_page():
+        # Store the current page's edits back into the items.
+        # Must be called before switching pages, replacing, or saving.
+        for e in state["entries"]:
+            e["item"]["current"] = e["widget"].get("1.0", "end-1c")
+
+    def total_pages():
+        return max(1, (len(state["items"]) + PAGE_SIZE - 1) // PAGE_SIZE)
+
+    def build_page(focus=None, scroll=0.0):
         for child in inner.winfo_children():
             child.destroy()
         state["entries"] = []
-        if not items:
+        items = state["items"]
+        pages = total_pages()
+        state["page"] = min(max(0, state["page"]), pages - 1)
+        start = state["page"] * PAGE_SIZE
+        shown = items[start:start + PAGE_SIZE]
+        page_var.set(f"Rows {start + 1}-{start + len(shown)} of {len(items)}" if items else "")
+        prev_btn.state(["disabled"] if state["page"] <= 0 else ["!disabled"])
+        next_btn.state(["disabled"] if state["page"] >= pages - 1 else ["!disabled"])
+        if not shown:
             ttk.Label(inner, text="No Text+ to show (try choosing tracks or \"Reload\").",
                       foreground="#a00").pack(anchor="w", pady=20)
             return
-        # Merge multiple tracks into one chronological list, top to bottom.
-        for n, it in enumerate(items, start=1):
+        # Merge multiple tracks into one chronological list, top to bottom
+        # (row numbers run across all pages).
+        for n, it in enumerate(shown, start=start + 1):
             title = f"{n}.  {it['start_tc']}  [V{it['track']}]  | {it['clip']}{it['suffix']}"
             box = ttk.LabelFrame(inner, text=title, padding=(8, 4))
             box.pack(fill="x", expand=True, pady=4, padx=2)
-            lines = max(1, min(6, it["text"].count("\n") + 1))
+            lines = max(1, min(6, it["current"].count("\n") + 1))
             txt = tk.Text(box, height=lines, wrap="word", font=("Segoe UI", 11))
-            txt.insert("1.0", it["text"])
-            txt.pack(fill="x", expand=True)
+            txt.insert("1.0", it["current"])
+            txt.grid(row=0, column=0, sticky="we")
+            # Button that deletes this row's clip from the timeline.
+            ttk.Button(box, text="✕ Delete", width=9,
+                       command=lambda i=it: delete_row(i)).grid(row=0, column=1, sticky="n", padx=(6, 0))
+            box.columnconfigure(0, weight=1)
             # Up/Down arrows move between entries (multi-line jumps only on the edge line).
             txt.bind("<Down>", lambda e: on_arrow(e, True))
             txt.bind("<Up>", lambda e: on_arrow(e, False))
@@ -346,7 +438,20 @@ def main():
             txt.bind("<Tab>", lambda e: on_tab(e, True))
             txt.bind("<Shift-Tab>", lambda e: on_tab(e, False))
             txt.bind("<Shift-ISO_Left_Tab>", lambda e: on_tab(e, False))
-            state["entries"].append({"tool": it["tool"], "widget": txt, "original": it["text"]})
+            state["entries"].append({"item": it, "widget": txt})
+        inner.update_idletasks()
+        canvas.configure(scrollregion=canvas.bbox("all"))
+        canvas.yview_moveto(scroll)
+        if focus and state["entries"]:
+            focus_widget(state["entries"][0 if focus == "first" else -1]["widget"])
+
+    def goto_page(delta, focus=None):
+        sync_page()
+        new_page = min(max(0, state["page"] + delta), total_pages() - 1)
+        if new_page == state["page"]:
+            return
+        state["page"] = new_page
+        build_page(focus=focus)
 
     def show_track_dialog(available):
         # available: [(track, trackname, count)] in ascending order.
@@ -393,12 +498,14 @@ def main():
             status_var.set("")
             messagebox.showwarning("TextPlusQuickEdit",
                                    "No open timeline found.\nOpen a timeline in Resolve, then click \"Reload\".")
-            build_rows([])
+            state["items"] = []
+            build_page()
             return
         fps = get_fps(project, timeline)
         all_items = collect_textplus(timeline, fps)
         if not all_items:
-            build_rows([])
+            state["items"] = []
+            build_page()
             status_var.set("No Text+ found in this timeline.")
             return
         # Derive the tracks that contain Text+ (number, name, count).
@@ -422,7 +529,11 @@ def main():
 
         sel = state["selected_tracks"]
         items = [it for it in all_items if it["track"] in sel]
-        build_rows(items)
+        for it in items:
+            it["current"] = it["text"]
+        state["items"] = items
+        state["page"] = 0
+        build_page()
         if sel:
             tracks_label = ", ".join(f"V{tr}" for tr in sorted(sel))
             status_var.set(f"Showing {len(items)} Text+ ({tracks_label})")
@@ -436,42 +547,42 @@ def main():
         load_items(ask=True)
 
     def do_replace(search, replace):
-        # Replace across the on-screen list. The actual Text+ titles are not
-        # changed until you click "Save All" (one confirmation step).
+        # Replace across every row on every page. The actual Text+ titles are
+        # not changed until you click "Save All" (one confirmation step).
         if not search:
             status_var.set("Enter the text to find.")
             return
-        entries = state["entries"]
-        if not entries:
+        sync_page()
+        items = state["items"]
+        if not items:
             status_var.set("No Text+ to replace.")
             return
         total = 0
-        for e in entries:
-            w = e["widget"]
-            cur = w.get("1.0", "end-1c")
-            n = cur.count(search)
+        for it in items:
+            n = it["current"].count(search)
             if n:
-                w.delete("1.0", "end")
-                w.insert("1.0", cur.replace(search, replace))
+                it["current"] = it["current"].replace(search, replace)
                 total += n
         if total:
-            status_var.set(f"Replaced {total} occurrence(s) (click \"Save All\" to apply).")
+            build_page(scroll=canvas.yview()[0])
+            status_var.set(f"Replaced {total} occurrence(s) across all pages (click \"Save All\" to apply).")
         else:
             status_var.set("No matches found.")
 
     def save_all():
-        entries = state["entries"]
-        if not entries:
+        sync_page()
+        items = state["items"]
+        if not items:
             status_var.set("Nothing to save.")
             return
         changed, failed = 0, 0
-        for e in entries:
-            new_text = e["widget"].get("1.0", "end-1c")
-            if new_text == e["original"]:
+        for it in items:
+            new_text = it["current"]
+            if new_text == it["text"]:
                 continue
             try:
-                e["tool"].SetInput("StyledText", new_text)
-                e["original"] = new_text
+                it["tool"].SetInput("StyledText", new_text)
+                it["text"] = new_text
                 changed += 1
             except Exception as err:
                 failed += 1
@@ -484,6 +595,71 @@ def main():
         else:
             status_var.set("No changes to save.")
 
+    def remove_deleted_from_list(clips):
+        # Remove the rows of deleted clips from the list and rebuild the page.
+        dead = {id(c) for c in clips}
+        state["items"] = [x for x in state["items"] if id(x["clipobj"]) not in dead]
+        build_page(scroll=canvas.yview()[0])
+
+    def delete_row(it):
+        # Row ✕ button: delete this Text+ clip from the timeline.
+        sync_page()  # keep unsaved edits in the other rows
+        clip = it["clipobj"]
+        siblings = [x for x in state["items"] if x["clipobj"] is clip]
+        preview = (it["current"].splitlines() or [""])[0]
+        if len(preview) > 20:
+            preview = preview[:20] + "…"
+        if is_blank(it["current"]):
+            preview = "(empty)"
+        msg = (f"Delete this Text+ from the timeline?\n\n"
+               f"{it['start_tc']}  [V{it['track']}]  {it['clip']}\n\"{preview}\"")
+        if len(siblings) > 1:
+            msg += (f"\n\nNote: this clip contains {len(siblings)} Text+ tools; "
+                    f"the whole clip will be deleted.")
+        msg += "\n\nThis tool cannot undo the deletion."
+        if not messagebox.askyesno("Confirm deletion", msg):
+            return
+        ok, err = delete_clips_from_timeline([clip])
+        if not ok:
+            messagebox.showerror("TextPlusQuickEdit",
+                                 "Could not delete the clip. Click \"Reload\" and try again."
+                                 + (f"\n\nDetails: {err}" if err else ""))
+            return
+        remove_deleted_from_list([clip])
+        status_var.set("Deleted 1 clip from the timeline.")
+
+    def delete_blanks():
+        # Delete every Text+ clip whose text is blank, including rows that
+        # were emptied in this window but not saved yet.
+        sync_page()
+        items = state["items"]
+        if not items:
+            status_var.set("No Text+ to check.")
+            return
+        # Group by clip; only clips whose Text+ tools are ALL blank are deleted.
+        by_clip = {}
+        for it in items:
+            by_clip.setdefault(id(it["clipobj"]), []).append(it)
+        targets = [g[0]["clipobj"] for g in by_clip.values()
+                   if all(is_blank(x["current"]) for x in g)]
+        if not targets:
+            status_var.set("No empty Text+ found.")
+            return
+        if not messagebox.askyesno("Confirm deletion",
+                                   f"Found {len(targets)} Text+ clip(s) with empty text.\n"
+                                   f"Delete them from the timeline?\n\n"
+                                   f"Video and audio clips are never touched.\n"
+                                   f"This tool cannot undo the deletion."):
+            return
+        ok, err = delete_clips_from_timeline(targets)
+        if not ok:
+            messagebox.showerror("TextPlusQuickEdit",
+                                 "Could not delete the clips. Click \"Reload\" and try again."
+                                 + (f"\n\nDetails: {err}" if err else ""))
+            return
+        remove_deleted_from_list(targets)
+        status_var.set(f"Deleted {len(targets)} empty Text+ clip(s) from the timeline.")
+
     def toggle_playback(event=None):
         # Toggle Resolve play/pause with F5, even while typing.
         if not _PLAYBACK_AVAILABLE:
@@ -492,7 +668,7 @@ def main():
         if send_play_pause():
             status_var.set("Toggled play/pause (F5).")
         else:
-            status_var.set("DaVinci Resolve window not found.")
+            status_var.set("Could not send the play key to Resolve (press F5 again).")
         return "break"
 
     # --- Bottom bar ---
@@ -503,6 +679,7 @@ def main():
     ttk.Button(bottom, text="Play/Pause (F5)", command=toggle_playback).pack(side="left", padx=(8, 0))
     save_btn = ttk.Button(bottom, text="Save All", command=save_all)
     save_btn.pack(side="right")
+    ttk.Button(bottom, text="Delete empty Text+", command=delete_blanks).pack(side="right", padx=(0, 10))
 
     # F5 (a key you don't type with) toggles play/pause. bind_all so it works
     # even when an entry has focus.
